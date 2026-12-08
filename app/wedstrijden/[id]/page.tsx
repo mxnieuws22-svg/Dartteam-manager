@@ -57,6 +57,17 @@ function WedstrijdDetail() {
   const [editIsHome, setEditIsHome] = useState(true);
   const [editLocation, setEditLocation] = useState("");
   const [editTentative, setEditTentative] = useState(false);
+  // Wedstrijd verzetten
+  const [moveDate, setMoveDate] = useState("");
+  const [moveTentative, setMoveTentative] = useState(false);
+  const [moveClearAnswers, setMoveClearAnswers] = useState(true);
+  const [moveClearLineup, setMoveClearLineup] = useState(true);
+  const [moved, setMoved] = useState<{
+    oldDate: string;
+    newDate: string;
+    tentative: boolean;
+    cleared: boolean;
+  } | null>(null);
   const [tentative, setTentative] = useState(false);
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [tab, setTab] = useState<
@@ -248,6 +259,112 @@ function WedstrijdDetail() {
     }
     setAvailable((prev) => ({ ...prev, [playerId]: isAvailable }));
     setMaybe((prev) => ({ ...prev, [playerId]: false }));
+  }
+
+  const longDate = (iso: string) =>
+    new Date(iso).toLocaleDateString("nl-NL", { dateStyle: "full" });
+
+  // Verzet de wedstrijd naar een nieuwe datum. Op wens gaan de antwoorden en de opstelling weg,
+  // omdat die voor de oude datum golden.
+  async function moveMatch(e: React.FormEvent) {
+    e.preventDefault();
+    if (!match || !moveDate) return;
+    const wipes = [
+      moveClearAnswers && "alle antwoorden",
+      moveClearLineup && "de opstelling en de koppels",
+    ].filter(Boolean);
+    if (
+      !confirm(
+        `De wedstrijd verzetten naar ${longDate(moveDate)}${
+          wipes.length > 0 ? ` en ${wipes.join(" en ")} wissen` : ""
+        }?`,
+      )
+    ) {
+      return;
+    }
+    setError("");
+    const oldDate = match.match_date;
+
+    const res = await supabase
+      .from("matches")
+      .update({ match_date: moveDate })
+      .eq("id", id);
+    if (res.error) {
+      setError("Verzetten mislukt.");
+      return;
+    }
+    // "Mogelijk" bewaren; bestaat het veld nog niet (SQL niet gedraaid), dan alleen een melding als het nodig was.
+    const flag = await supabase
+      .from("matches")
+      .update({ date_tentative: moveTentative })
+      .eq("id", id);
+    if (flag.error && moveTentative) {
+      setError(
+        "De wedstrijd is verzet, maar 'mogelijk' kon niet worden bewaard. Is supabase/datum_mogelijk.sql al gedraaid in Supabase?",
+      );
+    }
+    if (moveClearAnswers) {
+      const del = await supabase
+        .from("availability")
+        .delete()
+        .eq("match_id", id);
+      if (del.error) {
+        setError("De wedstrijd is verzet, maar de antwoorden wissen mislukte.");
+        return;
+      }
+      setAvailable({});
+      setMaybe({});
+    }
+    if (moveClearLineup) {
+      const del = await supabase.from("lineup").delete().eq("match_id", id);
+      if (del.error) {
+        setError("De wedstrijd is verzet, maar de opstelling wissen mislukte.");
+        return;
+      }
+      // De koppels horen bij de opstelling; bestaat de tabel niet, dan is er niets te wissen.
+      await supabase.from("pairs").delete().eq("match_id", id);
+      setLineup({});
+      setPositions({});
+      setOrderDraft([]);
+    }
+
+    setMatch((prev) => (prev ? { ...prev, match_date: moveDate } : prev));
+    setEditDate(moveDate);
+    setTentative(flag.error ? false : moveTentative);
+    setEditTentative(flag.error ? false : moveTentative);
+    setMoved({
+      oldDate,
+      newDate: moveDate,
+      tentative: moveTentative,
+      cleared: moveClearAnswers,
+    });
+    setMoveDate("");
+    setMoveTentative(false);
+  }
+
+  // Het bericht voor de groep over de verzetting.
+  function shareMoved() {
+    if (!match || !moved) return;
+    const lines = [
+      `🎯 *Wedstrijd tegen ${match.opponent || "onbekende tegenstander"} is verzet*`,
+      `📅 Nieuwe datum: ${longDate(moved.newDate)}${
+        moved.tentative ? " (datum nog niet zeker)" : ""
+      }`,
+      `(Het was ${longDate(moved.oldDate)}.)`,
+      "",
+    ];
+    if (moved.cleared) {
+      lines.push(
+        "Je eerdere antwoord geldt niet meer. Geef opnieuw door of je kunt, via je persoonlijke link.",
+        "",
+      );
+    }
+    lines.push("Darten met je Hart ❤️", window.location.origin);
+    window.open(
+      `https://wa.me/?text=${encodeURIComponent(lines.join("\n"))}`,
+      "_blank",
+      "noopener",
+    );
   }
 
   async function saveMatch(e: React.FormEvent) {
@@ -1104,6 +1221,72 @@ function WedstrijdDetail() {
 
       {show("bewerken") && (
         <>
+          {isAdmin && (
+            <section className="space-y-3 rounded border bg-white p-3">
+              <h2 className="font-semibold">Wedstrijd verzetten</h2>
+              {moved && (
+                <div className="space-y-2 rounded border border-green-300 bg-green-50 p-3">
+                  <p className="text-sm font-semibold text-green-900">
+                    Verzet naar {longDate(moved.newDate)}
+                    {moved.tentative ? " (mogelijk)" : ""}.
+                  </p>
+                  <button
+                    onClick={shareMoved}
+                    className="w-full rounded bg-green-700 px-4 py-2 font-semibold text-white"
+                  >
+                    Meld de verzetting in de groep
+                  </button>
+                  {moved.cleared && (
+                    <p className="text-sm text-green-900/70">
+                      Vraag daarna opnieuw wie er kan: ga naar Wie kan? en kies
+                      Persoonlijke links per speler, Iedereen.
+                    </p>
+                  )}
+                </div>
+              )}
+              <form onSubmit={moveMatch} className="space-y-2">
+                <input
+                  type="date"
+                  value={moveDate}
+                  onChange={(e) => setMoveDate(e.target.value)}
+                  required
+                  aria-label="Nieuwe datum"
+                  className="w-full rounded border border-green-300 p-2 text-gray-900"
+                />
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={moveTentative}
+                    onChange={(e) => setMoveTentative(e.target.checked)}
+                  />
+                  Datum is nog niet zeker (mogelijk)
+                </label>
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={moveClearAnswers}
+                    onChange={(e) => setMoveClearAnswers(e.target.checked)}
+                  />
+                  Antwoorden wissen: iedereen opnieuw vragen
+                </label>
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={moveClearLineup}
+                    onChange={(e) => setMoveClearLineup(e.target.checked)}
+                  />
+                  Opstelling en koppels wissen
+                </label>
+                <button
+                  type="submit"
+                  className="rounded bg-green-700 px-4 py-2 font-semibold text-white"
+                >
+                  Verzet wedstrijd
+                </button>
+              </form>
+            </section>
+          )}
+
           {isAdmin && (
             <details open className="rounded border bg-white p-2">
               <summary className="cursor-pointer font-semibold text-green-700">
